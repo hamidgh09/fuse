@@ -305,6 +305,11 @@ func (m *message) detachedHeader() Header {
 }
 
 func (h *Header) respond(msg []byte) {
+	// A detached header belongs to a request the kernel expects no answer
+	// to, and its message is back in the pool already.
+	if h.msg == nil {
+		return
+	}
 	out := (*outHeader)(unsafe.Pointer(&msg[0]))
 	out.Unique = uint64(h.ID)
 	h.Conn.respond(msg)
