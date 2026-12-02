@@ -287,7 +287,21 @@ func (h *Header) Hdr() *Header {
 }
 
 func (h *Header) noResponse() {
-	putMessage(h.msg)
+	if h.msg != nil {
+		putMessage(h.msg)
+	}
+}
+
+// detachedHeader returns the message's header and puts the message back in
+// the pool. For requests that are decoded in full and never answered: the
+// kernel sends FORGETs in bursts of thousands, each is served on its own
+// goroutine, and holding a 135 KB message per goroutine until its handler
+// returns adds up to hundreds of megabytes.
+func (m *message) detachedHeader() Header {
+	h := m.Header()
+	h.msg = nil
+	putMessage(m)
+	return h
 }
 
 func (h *Header) respond(msg []byte) {
@@ -622,9 +636,10 @@ func (c *Conn) ReadRequest() (Request, error) {
 		if m.len() < unsafe.Sizeof(*in) {
 			goto corrupt
 		}
+		n := in.Nlookup
 		req = &ForgetRequest{
-			Header: m.Header(),
-			N:      in.Nlookup,
+			Header: m.detachedHeader(),
+			N:      n,
 		}
 
 	case opGetattr:
@@ -1082,7 +1097,7 @@ func (c *Conn) ReadRequest() (Request, error) {
 			})
 		}
 		req = &BatchForgetRequest{
-			Header: m.Header(),
+			Header: m.detachedHeader(),
 			Forget: items,
 		}
 

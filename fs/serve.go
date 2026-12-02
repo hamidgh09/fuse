@@ -518,6 +518,11 @@ func (s *Server) Serve(fs FS) error {
 	}
 	// Recognize the root node if it's ever returned from Lookup,
 	// passed to Invalidate, etc.
+	s.meta.Lock()
+	if r, ok := root.(NodeRegistrar); ok && !r.Register() {
+		s.meta.Unlock()
+		return errors.New("root node refused the kernel's reference")
+	}
 	s.nodeRef[root] = 1
 	s.node = append(s.node, nil, &serveNode{
 		inode:      1,
@@ -526,6 +531,7 @@ func (s *Server) Serve(fs FS) error {
 		refs:       1,
 	})
 	s.handle = append(s.handle, nil)
+	s.meta.Unlock()
 
 	for {
 		req, err := s.conn.ReadRequest()
@@ -1226,7 +1232,11 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 
 	case *fuse.LookupRequest:
 		var s *fuse.LookupResponse
-		for {
+		for attempt := 1; ; attempt++ {
+			// An interrupted request must not keep looking up.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var n2 Node
 			var err error
 			s = &fuse.LookupResponse{}
@@ -1246,8 +1256,9 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 				break
 			}
 			// A forget retired n2 after Lookup chose it. The node it
-			// returns now is one the forget has not seen.
-			if _, retired := err.(nodeRetiredError); !retired {
+			// returns now is one the forget has not seen. A file system
+			// that keeps returning a retired node gets ESTALE.
+			if _, retired := err.(nodeRetiredError); !retired || attempt == maxLookupAttempts {
 				return err
 			}
 		}
@@ -1303,6 +1314,10 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 			return err
 		}
 		if err := c.saveLookup(ctx, &s.LookupResponse, snode, r.Name, n2); err != nil {
+			// The kernel never learns of h2, so no RELEASE will come for it.
+			if h, ok := h2.(HandleReleaser); ok {
+				h.Release(ctx, &fuse.ReleaseRequest{Header: fuse.Header{Uid: r.Uid, Gid: r.Gid, Pid: r.Pid}, Flags: r.Flags})
+			}
 			return err
 		}
 		s.Handle = c.saveHandle(h2)
@@ -1793,6 +1808,10 @@ func (c *Server) saveLookup(ctx context.Context, s *fuse.LookupResponse, snode *
 	}
 	return nil
 }
+
+// maxLookupAttempts is how often a Lookup is run for one request when the
+// node it returns refuses the kernel's reference.
+const maxLookupAttempts = 4
 
 // nodeRetiredError is what saveLookup returns for a node whose
 // NodeRegistrar refused the kernel's reference.
